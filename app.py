@@ -35,181 +35,151 @@ crypto_pairs = [
     "BAL-USD", "ZEN-USD", "ONE3945-USD", "HNT-USD", "MINA-USD"
 ]
 
-def normalize_ohlc_windows(windows_ohlc):
-    w_min = windows_ohlc.min(axis=(1, 2), keepdims=True)
-    w_max = windows_ohlc.max(axis=(1, 2), keepdims=True)
+def norm_win(w):
+    w_min = w.min(axis=(1, 2), keepdims=True)
+    w_max = w.max(axis=(1, 2), keepdims=True)
     denom = np.where((w_max - w_min) == 0, 1e-8, (w_max - w_min))
-    norm_ohlc = (windows_ohlc - w_min) / denom
-    norm_body = (norm_ohlc[:, :, 3] - norm_ohlc[:, :, 0]) * 1.5
-    candle_color = np.sign(windows_ohlc[:, :, 3] - windows_ohlc[:, :, 0]) * 0.4
-    flat_ohlc = norm_ohlc.reshape(windows_ohlc.shape[0], -1)
-    return np.hstack([flat_ohlc, norm_body, candle_color])
+    n_ohlc = (w - w_min) / denom
+    n_body = (n_ohlc[:, :, 3] - n_ohlc[:, :, 0]) * 1.5
+    c_col = np.sign(w[:, :, 3] - w[:, :, 0]) * 0.4
+    return np.hstack([n_ohlc.reshape(w.shape[0], -1), n_body, c_col])
 
 def run_scanner():
-    interval = "15m"
-    period = "60d"
-    pattern_length = 6
-    future_candles = pattern_length * 4
-    sample_matches = 5
-    min_range_pct = 0.60
-    required_win_rate = 100.0
+    plen, fut_c, s_match = 6, 24, 5
+    min_rng, req_wr = 0.60, 100.0
 
-    with st.spinner("सभी 100 क्रिप्टो पेयर्स का लाइव डेटा डाउनलोड और स्कैन हो रहा है... कृपया 15-20 सेकंड प्रतीक्षा करें।"):
-        raw_data = yf.download(
-            tickers=crypto_pairs,
-            period=period,
-            interval=interval,
-            group_by='ticker',
-            threads=True,
-            progress=False,
-            auto_adjust=True
-        )
+    with st.spinner("100 क्रिप्टो पेयर्स का लाइव डेटा स्कैन हो रहा है (15-20 सेकंड)..."):
+        raw = yf.download(crypto_pairs, period="60d", interval="15m", group_by='ticker', threads=True, progress=False, auto_adjust=True)
+        best, max_ex = None, -1.0
+        v_cnt, f_cnt, z_cnt, p_cnt = 0, 0, 0, 0
 
-        best_overall = None
-        highest_exactness = -1.0
-        valid_pairs_count = 0
-        skipped_flat_count = 0
-        skipped_bad_zone_count = 0
-        passed_all_filters_count = 0
-
-        for ticker in crypto_pairs:
+        for t in crypto_pairs:
             try:
-                if ticker not in raw_data.columns.get_level_values(0):
-                    continue
-                df = raw_data[ticker].copy()
-                df.dropna(subset=['Open', 'High', 'Low', 'Close'], inplace=True)
-                if len(df) < 250:
-                    continue
+                if t not in raw.columns.get_level_values(0): continue
+                df = raw[t].dropna(subset=['Open', 'High', 'Low', 'Close']).copy()
+                if len(df) < 250: continue
+                df.index = df.index.tz_localize('UTC').tz_convert('Asia/Kolkata') if df.index.tz is None else df.index.tz_convert('Asia/Kolkata')
 
-                if df.index.tz is None:
-                    df.index = df.index.tz_localize('UTC').tz_convert('Asia/Kolkata')
-                else:
-                    df.index = df.index.tz_convert('Asia/Kolkata')
+                ohlc = df[['Open', 'High', 'Low', 'Close']].values
+                c_ohlc = ohlc[-(plen + 1):-1]
+                c_df = df.iloc[-(plen + 1):-1]
+                c_hi, c_lo, c_cl = float(np.max(c_ohlc[:, 1])), float(np.min(c_ohlc[:, 2])), float(c_ohlc[-1, 3])
+                if c_lo == 0 or c_hi == c_lo: continue
 
-                ohlc_values = df[['Open', 'High', 'Low', 'Close']].values
-                current_ohlc = ohlc_values[-(pattern_length + 1):-1]
-                current_df = df.iloc[-(pattern_length + 1):-1]
+                rng_pct = ((c_hi - c_lo) / c_lo) * 100.0
+                if rng_pct < min_rng or np.sum(np.abs(c_ohlc[:, 3] - c_ohlc[:, 0]) < (c_cl * 0.0002)) > 2:
+                    f_cnt += 1; continue
 
-                c_high = float(np.max(current_ohlc[:, 1]))
-                c_low = float(np.min(current_ohlc[:, 2]))
-                c_close = float(current_ohlc[-1, 3])
-                if c_low == 0 or c_high == c_low:
-                    continue
-                range_pct = ((c_high - c_low) / c_low) * 100.0
-                flat_candles = np.sum(np.abs(current_ohlc[:, 3] - current_ohlc[:, 0]) < (c_close * 0.0002))
-                if range_pct < min_range_pct or flat_candles > 2:
-                    skipped_flat_count += 1
-                    continue
+                pos = (c_cl - c_lo) / (c_hi - c_lo)
+                if 0.35 < pos < 0.65:
+                    z_cnt += 1; continue
 
-                price_pos_in_range = (c_close - c_low) / (c_high - c_low)
-                if 0.35 < price_pos_in_range < 0.65:
-                    skipped_bad_zone_count += 1
-                    continue
+                is_buy = (pos <= 0.35)
+                v_cnt += 1
+                c_vec = norm_win(c_ohlc[np.newaxis, :, :])[0]
 
-                is_current_buy_zone = (price_pos_in_range <= 0.35)
-                valid_pairs_count += 1
-                current_vec = normalize_ohlc_windows(current_ohlc[np.newaxis, :, :])[0]
+                h_lim = len(ohlc) - (plen + fut_c + 10)
+                wins = sliding_window_view(ohlc[:h_lim + plen], (plen, 4))[:, 0, :, :]
+                h_hi, h_lo, h_cl = np.max(wins[:, :, 1], axis=1), np.min(wins[:, :, 2], axis=1), wins[:, -1, 3]
+                h_den = np.where((h_hi - h_lo) == 0, 1e-8, (h_hi - h_lo))
+                h_rng = ((h_hi - h_lo) / np.where(h_lo == 0, 1e-8, h_lo)) * 100.0
+                h_pos = (h_cl - h_lo) / h_den
 
-                hist_limit = len(ohlc_values) - (pattern_length + future_candles + 10)
-                all_windows = sliding_window_view(
-                    ohlc_values[:hist_limit + pattern_length],
-                    window_shape=(pattern_length, 4)
-                )[:, 0, :, :]
+                mask = (h_rng >= min_rng) & (h_pos <= 0.35 if is_buy else h_pos >= 0.65)
+                if np.sum(mask) < s_match: continue
 
-                h_highs = np.max(all_windows[:, :, 1], axis=1)
-                h_lows = np.min(all_windows[:, :, 2], axis=1)
-                h_closes = all_windows[:, -1, 3]
-                h_denom = np.where((h_highs - h_lows) == 0, 1e-8, (h_highs - h_lows))
-                h_ranges = ((h_highs - h_lows) / np.where(h_lows == 0, 1e-8, h_lows)) * 100.0
-                h_zone_pos = (h_closes - h_lows) / h_denom
+                v_map = np.where(mask)[0]
+                dists = np.linalg.norm(norm_win(wins[mask]) - c_vec, axis=1)
+                s_idx = np.argsort(dists)
 
-                if is_current_buy_zone:
-                    valid_hist_mask = (h_ranges >= min_range_pct) & (h_zone_pos <= 0.35)
-                else:
-                    valid_hist_mask = (h_ranges >= min_range_pct) & (h_zone_pos >= 0.65)
+                top = []
+                for si in s_idx:
+                    oi = int(v_map[si])
+                    if all(abs(oi - ch) >= plen for ch in top): top.append(oi)
+                    if len(top) == s_match: break
+                if len(top) < s_match: continue
 
-                if np.sum(valid_hist_mask) < sample_matches:
-                    continue
+                bg, bd, sg, sd, minfo = [], [], [], [], []
+                for rk, idx in enumerate(top):
+                    mw = ohlc[idx:idx+plen]
+                    mh, ml, mc = float(np.max(mw[:, 1])), float(np.min(mw[:, 2])), float(mw[-1, 3])
+                    mz = ((mc - ml) / (mh - ml)) * 100.0 if mh > ml else 0.0
+                    fut = ohlc[idx+plen:idx+plen+fut_c]
+                    fh, fl = float(np.max(fut[:, 1])), float(np.min(fut[:, 2]))
+                    b_g, b_d = ((fh - mc) / mc) * 100.0, ((mc - fl) / mc) * 100.0
+                    s_g, s_d = ((mc - fl) / mc) * 100.0, ((fh - mc) / mc) * 100.0
+                    bg.append(b_g); bd.append(b_d); sg.append(s_g); sd.append(s_d)
+                    minfo.append({'rank': rk+1, 'start': df.index[idx].strftime('%d %b %Y %H:%M'), 'end': df.index[idx+plen-1].strftime('%d %b %Y %H:%M'), 'zone': mz, 'bg': b_g, 'bd': b_d, 'sg': s_g, 'sd': s_d})
 
-                valid_indices_map = np.where(valid_hist_mask)[0]
-                filtered_windows = all_windows[valid_hist_mask]
-                all_vecs = normalize_ohlc_windows(filtered_windows)
-                distances = np.linalg.norm(all_vecs - current_vec, axis=1)
-                sorted_sub_indices = np.argsort(distances)
+                b_wr = (sum(1 for i in range(s_match) if bg[i] > bd[i]) / s_match) * 100.0
+                s_wr = (sum(1 for i in range(s_match) if sg[i] > sd[i]) / s_match) * 100.0
+                if (is_buy and b_wr < req_wr) or (not is_buy and s_wr < req_wr): continue
 
-                top_indices = []
-                for sub_idx in sorted_sub_indices:
-                    orig_idx = int(valid_indices_map[sub_idx])
-                    if all(abs(orig_idx - chosen) >= pattern_length for chosen in top_indices):
-                        top_indices.append(orig_idx)
-                    if len(top_indices) == sample_matches:
-                        break
+                p_cnt += 1
+                ex = max(0.0, (1.0 - (float(dists[s_idx[0]]) / np.sqrt(plen*4 + plen*2.25 + plen*0.16))) * 100.0)
+                if ex > max_ex:
+                    max_ex = ex
+                    best = {'t': t, 'cdf': c_df, 'hdf': df.iloc[top[0]:top[0]+plen+fut_c], 'ex': ex, 'zpos': pos*100.0, 'buy': is_buy,
+                            'cs': c_df.index[0].strftime('%d %b %Y %H:%M'), 'ce': c_df.index[-1].strftime('%d %b %Y %H:%M'),
+                            'hs': df.index[top[0]].strftime('%d %b %Y %H:%M'), 'he': df.index[top[0]+plen-1].strftime('%d %b %Y %H:%M'),
+                            'cp': c_cl, 'abu': np.mean(bg), 'abd': np.mean(bd), 'asu': np.mean(sg), 'asd': np.mean(sd), 'minfo': minfo}
+            except Exception:
+                continue
 
-                if len(top_indices) < sample_matches:
-                    continue
+        st.info(f"सक्रिय पेयर्स: {v_cnt} | फ्लैट हटाए: {f_cnt} | Mid-Zone हटाए: {z_cnt} | सभी शर्तें पास: {p_cnt}")
 
-                buy_gains, sell_gains = [], []
-                buy_drawdowns, sell_drawdowns = [], []
-                matches_info = []
+        if best:
+            cp = best['cp']
+            dec = 8 if cp < 0.01 else (4 if cp < 10 else 2)
+            if best['buy']:
+                side, wside = "BUY (LONG)", "SELL (SHORT)"
+                ztxt = f"सपोर्ट ज़ोन के पास (नीचे से {best['zpos']:.1f}% पर)"
+                sl_p = max(0.50, min(best['abd'] * 1.15, 2.5))
+                tp_p, rr_p = best['abu'], sl_p * 3.5
+                sl_pr, tp_pr, rr_pr = cp*(1-sl_p/100), cp*(1+tp_p/100), cp*(1+rr_p/100)
+                rb = f"सभी 5/5 (100%) मैचों में बढ़त मिली (औसत +{best['abu']:.2f}%)"
+                rw = f"SELL में औसत केवल +{best['asu']:.2f}% गिरावट मिली"
+            else:
+                side, wside = "SELL (SHORT)", "BUY (LONG)"
+                ztxt = f"रेजिस्टेंस ज़ोन के पास (ऊपर {best['zpos']:.1f}% पर)"
+                sl_p = max(0.50, min(best['asd'] * 1.15, 2.5))
+                tp_p, rr_p = best['asu'], sl_p * 3.5
+                sl_pr, tp_pr, rr_pr = cp*(1+sl_p/100), cp*(1-tp_p/100), cp*(1-rr_p/100)
+                rb = f"सभी 5/5 (100%) मैचों में गिरावट मिली (औसत +{best['asu']:.2f}%)"
+                rw = f"BUY में औसत केवल +{best['abu']:.2f}% बढ़त मिली"
 
-                for rank, idx in enumerate(top_indices):
-                    m_window = ohlc_values[idx : idx + pattern_length]
-                    m_high = float(np.max(m_window[:, 1]))
-                    m_low = float(np.min(m_window[:, 2]))
-                    m_close = float(m_window[-1, 3])
-                    m_zone = ((m_close - m_low) / (m_high - m_low)) * 100.0 if m_high > m_low else 0.0
+            st.success(f"### 🏆 सर्वश्रेष्ठ पैटर्न: **{best['t']}** (सटीकता: {best['ex']:.2f}%)")
+            st.write(f"**📍 ज़ोन:** {ztxt} | **📅 वर्तमान (IST):** {best['cs']} से {best['ce']} | **🔍 #1 मैच:** {best['hs']} से {best['he']}")
+            c1, c2 = st.columns(2)
+            c1.markdown(f"#### ✅ बेहतर साइड: `{side}`\n{rb}")
+            c2.markdown(f"#### ❌ खराब साइड: `{wside}`\n{rw}")
 
-                    entry_p = m_close
-                    fut = ohlc_values[idx + pattern_length : idx + pattern_length + future_candles]
-                    max_h = float(np.max(fut[:, 1]))
-                    min_l = float(np.min(fut[:, 2]))
+            st.markdown("---")
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("दिशा (Action)", side)
+            m2.metric("एंट्री (Entry)", f"${cp:.{dec}f}")
+            m3.metric(f"स्टॉप-लॉस ({sl_p:.2f}%)", f"${sl_pr:.{dec}f}")
+            m4.metric(f"1:3.5 टारगेट ({rr_p:.2f}%)", f"${rr_pr:.{dec}f}")
+            st.write(f"**24-कैंडल औसत टारगेट:** `${tp_pr:.{dec}f}` (औसत लाभ: {tp_p:.2f}%)")
 
-                    b_gain = ((max_h - entry_p) / entry_p) * 100.0
-                    b_dd = ((entry_p - min_l) / entry_p) * 100.0
-                    s_gain = ((entry_p - min_l) / entry_p) * 100.0
-                    s_dd = ((max_h - entry_p) / entry_p) * 100.0
+            st.markdown("### 📋 पिछले सभी 5/5 (100% सफल) मैचों का विवरण")
+            tdata = [{"मैच #": m['rank'], "शुरुआत": m['start'], "अंत": m['end'], "ज़ोन": f"{m['zone']:.1f}%",
+                      "लाभ": f"+{m['bg'] if best['buy'] else m['sg']:.2f}%",
+                      "गिरावट/DD": f"-{m['bd'] if best['buy'] else m['sd']:.2f}%"} for m in best['minfo']]
+            st.table(pd.DataFrame(tdata))
 
-                    buy_gains.append(b_gain)
-                    buy_drawdowns.append(b_dd)
-                    sell_gains.append(s_gain)
-                    sell_drawdowns.append(s_dd)
+            fig, ax = plt.subplots(1, 2, figsize=(15, 5))
+            mpf.plot(best['cdf'], type='candle', style='charles', ax=ax[0], warn_too_much_data=1000)
+            ax[0].set_title(f"{best['t']} - Current 6 Candles (15m)")
+            mpf.plot(best['hdf'], type='candle', style='charles', ax=ax[1], warn_too_much_data=1000)
+            ax[1].axvline(x=plen-0.5, color='blue', linestyle='--')
+            ax[1].set_title(f"{best['t']} - #1 Match ({best['ex']:.2f}%)")
+            plt.tight_layout()
+            st.pyplot(fig)
+        else:
+            st.error("❌ अभी कोई क्रिप्टो पेयर 100% (5/5) और सख्त ज़ोन की शर्त पूरी नहीं कर रहा है।")
 
-                    matches_info.append({
-                        'rank': rank + 1,
-                        'start': df.index[idx].strftime('%d %b %Y %H:%M'),
-                        'end': df.index[idx + pattern_length - 1].strftime('%d %b %Y %H:%M'),
-                        'zone_pos': m_zone,
-                        'buy_gain': b_gain,
-                        'buy_dd': b_dd,
-                        'sell_gain': s_gain,
-                        'sell_dd': s_dd
-                    })
-
-                buy_wins = sum(1 for i in range(sample_matches) if buy_gains[i] > buy_drawdowns[i])
-                sell_wins = sum(1 for i in range(sample_matches) if sell_gains[i] > sell_drawdowns[i])
-                buy_wr = (buy_wins / sample_matches) * 100.0
-                sell_wr = (sell_wins / sample_matches) * 100.0
-
-                if is_current_buy_zone and buy_wr < required_win_rate:
-                    continue
-                if (not is_current_buy_zone) and sell_wr < required_win_rate:
-                    continue
-
-                passed_all_filters_count += 1
-                best_idx = top_indices[0]
-                best_dist = float(distances[sorted_sub_indices[0]])
-                max_possible_dist = np.sqrt(pattern_length * 4 + pattern_length * (1.5**2) + pattern_length * (0.4**2))
-                exactness_pct = max(0.0, (1.0 - (best_dist / max_possible_dist)) * 100.0)
-
-                if exactness_pct > highest_exactness:
-                    highest_exactness = exactness_pct
-                    best_overall = {
-                        'ticker': ticker,
-                        'current_df': current_df,
-                        'hist_df': df.iloc[best_idx : best_idx + pattern_length + future_candles],
-                        'exactness': exactness_pct,
-                        'range_pct': range_pct,
-                        'zone_pos': price_pos_in_range * 100.0,
-                        'is_buy_zone': is_current_buy_zone,
-                        'curr_start': current_df.index[0].strftime('%d %b %Y %H:%M'),
-                        'curr_end': current_df.index[-1].strftime('%d %b %Y %H:%M'),
+if st.button("🔄 दोबारा लाइव स्कैन करें"):
+    run_scanner()
+else:
+    run_scanner()
