@@ -187,3 +187,4 @@ def compute_flip_radar(ohlc, hist_vecs, c_ohlc, c_vol, current_is_buy, avg_up, a
         pressure = base_pressure
     price_msg = f"Instant {target_dir} at ₹{instant_flip_price:,.2f}" if instant_flip_price else "No Instant Flip within ±2.5%"
     return {
+        'flip_candles': flip_candles if flip_candles is not None else 999,
