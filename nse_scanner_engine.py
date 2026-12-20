@@ -11,7 +11,7 @@ warnings.filterwarnings('ignore')
 NSE_FNO_STOCKS = [
     "RELIANCE.NS", "HDFCBANK.NS", "ICICIBANK.NS", "INFY.NS", "TCS.NS",
     "SBIN.NS", "BHARTIARTL.NS", "AXISBANK.NS", "LT.NS", "KOTAKBANK.NS",
-    "M&M.NS", "TATAMOTORS.NS", "BAJFINANCE.NS", "SUNPHARMA.NS", "NTPC.NS",
+    "M&M.NS", "BAJAJ-AUTO.NS", "BAJFINANCE.NS", "SUNPHARMA.NS", "NTPC.NS",
     "TITAN.NS", "MARUTI.NS", "ADANIENT.NS", "TRENT.NS", "BEL.NS"
 ]
 
@@ -45,6 +45,14 @@ def get_atm_strike(spot_price):
         step = 100
     return int(round(spot_price / step) * step), step
 
+def get_prev_day_close(df):
+    dates = df.index.date
+    last_date = dates[-1]
+    prev_mask = dates < last_date
+    if np.any(prev_mask):
+        return float(df['Close'].values[prev_mask][-1])
+    return float(df['Close'].iloc[max(0, len(df) - 26)])
+
 def build_block_vectors(windows_ohlc, windows_vol):
     w_min = windows_ohlc.min(axis=(1, 2), keepdims=True)
     w_max = windows_ohlc.max(axis=(1, 2), keepdims=True)
@@ -66,7 +74,7 @@ def evaluate_stock_future(ohlc_values, df_index, top_orig_indices, block_len, fu
     is_buy = avg_up >= avg_dn
     adv_arr, fav_arr = (dn_moves, up_moves) if is_buy else (up_moves, dn_moves)
     sl_pct = max(0.35, min(float(np.percentile(adv_arr, 75)) * 1.05, 1.20))
-    target_pct = max(sl_pct * 2.2, min(float(np.percentile(fav_arr, 45)), sl_pct * 3.0))
+    target_pct = max(sl_pct * 1.8, min(float(np.percentile(fav_arr, 45)), sl_pct * 2.5))
     total_wins, oos_wins, win_candles, matches_info = 0, 0, list(), list()
     for rank, o_idx in enumerate(top_orig_indices):
         ep = float(ohlc_values[o_idx + block_len - 1, 3])
@@ -107,7 +115,7 @@ def evaluate_stock_future(ohlc_values, df_index, top_orig_indices, block_len, fu
         })
     overall_wr = (total_wins / len(top_orig_indices)) * 100.0
     oos_wr = (oos_wins / len(oos_set)) * 100.0
-    badge = "🔥 STRONG MOMENTUM" if (oos_wins >= 3 and overall_wr >= 55.0) else ("🟡 MODERATE" if oos_wins >= 2 else "⛔ WEAK / CHOPPY")
+    badge = "🔥 STRONG MOMENTUM" if (oos_wins >= 3 and overall_wr >= 50.0) else ("🟡 MODERATE" if oos_wins >= 2 else "⛔ WEAK / CHOPPY")
     return {
         'is_buy': is_buy, 'action_badge': badge,
         'direction': "BUY CE (Bullish)" if is_buy else "BUY PE (Bearish)",
@@ -115,6 +123,7 @@ def evaluate_stock_future(ohlc_values, df_index, top_orig_indices, block_len, fu
         'sl_pct': sl_pct, 'target_pct': target_pct, 'actual_rr': target_pct/sl_pct,
         'avg_up': avg_up, 'avg_dn': avg_dn, 'matches_info': matches_info
     }
+
 def compute_flip_radar(ohlc, hist_vecs, c_ohlc, c_vol, current_is_buy, avg_up, avg_dn, block_len, future_len, sample_matches=15, max_lookahead=8):
     target_dir = "BUY CE" if not current_is_buy else "BUY PE"
     curr_dir = "CE" if current_is_buy else "PE"
@@ -178,199 +187,3 @@ def compute_flip_radar(ohlc, hist_vecs, c_ohlc, c_vol, current_is_buy, avg_up, a
         pressure = base_pressure
     price_msg = f"Instant {target_dir} at ₹{instant_flip_price:,.2f}" if instant_flip_price else "No Instant Flip within ±2.5%"
     return {
-        'flip_candles': flip_candles if flip_candles is not None else 999,
-        'flip_countdown_str': time_msg,
-        'flip_price_str': price_msg,
-        'flip_pressure_pct': pressure
-    }
-
-def compute_prev_pressure(ohlc, hist_vecs, prev_ohlc, prev_vol, current_is_buy, block_len, future_len, sample_matches=15):
-    p_vec = build_block_vectors(prev_ohlc[np.newaxis, :, :], prev_vol[np.newaxis, :])[0]
-    p_dists = np.linalg.norm(hist_vecs - p_vec, axis=1)
-    p_top = list()
-    for s_i in np.argsort(p_dists):
-        if all(abs(int(s_i) - ch) >= 12 for ch in p_top):
-            p_top.append(int(s_i))
-        if len(p_top) == sample_matches:
-            break
-    if len(p_top) < sample_matches:
-        return 0
-    p_chrono = sorted(p_top)[:10]
-    p_up = float(np.mean([max(0.0, ((np.max(ohlc[i+block_len:i+block_len+future_len, 1]) - ohlc[i+block_len-1, 3]) / ohlc[i+block_len-1, 3]) * 100.0) for i in p_chrono]))
-    p_dn = float(np.mean([max(0.0, ((ohlc[i+block_len-1, 3] - np.min(ohlc[i+block_len:i+block_len+future_len, 2])) / ohlc[i+block_len-1, 3]) * 100.0) for i in p_chrono]))
-    tot = max(p_up + p_dn, 1e-8)
-    minority = p_up if not current_is_buy else p_dn
-    return min(99, max(5, int(round((minority / tot) * 180))))
-def evaluate_nse_chakravyuh(results, rel_map, nifty_2h, vix_val):
-    if not results or not rel_map:
-        return {'has_trade': False, 'conclusion': "अभी कोई Nifty/Stock Option ब्रेकआउट सेटअप नहीं है — कोई ट्रेड न लें", 'setup_row': None, 'reversals': list()}
-    pos_2h = [v['m2h'] for v in rel_map.values() if v['m2h'] > 0]
-    neg_2h = [abs(v['m2h']) for v in rel_map.values() if v['m2h'] < 0]
-    avg_pos_2h = float(np.mean(pos_2h)) if pos_2h else 0.0
-    avg_neg_2h = float(np.mean(neg_2h)) if neg_2h else 0.0
-    candidates = list()
-    reversals = list()
-    for r in results:
-        tkr = r['ticker']
-        if tkr not in rel_map:
-            continue
-        m = rel_map[tkr]
-        fp = float(r['flip_pressure_pct'])
-        prev_fp = float(r.get('prev_flip_pressure_pct', 0))
-        vol_r = float(r.get('vol_ratio', 1.0))
-
-        ce_nifty_ok = (-0.35 <= nifty_2h <= 1.10)
-        ce_alpha = (m['alpha'] >= 1.25)
-        ce_2h = (m['m2h'] > 0) and (avg_pos_2h > 0) and (m['m2h'] >= 1.8 * avg_pos_2h)
-        ce_fp = (not r['is_buy']) and (55.0 <= fp <= 85.0) and (fp > prev_fp)
-        ce_exh = (m['m1d'] <= 4.50)
-        ce_vol = (vol_r >= 1.35)
-        if ce_nifty_ok and ce_alpha and ce_2h and ce_fp and ce_exh and ce_vol:
-            score = abs(m['alpha']) + vol_r + (r['oos_wr'] / 50.0)
-            candidates.append((score, "CE", r, m, vol_r))
-
-        pe_nifty_ok = (-1.10 <= nifty_2h <= 0.35)
-        pe_alpha = (m['alpha'] <= -1.25)
-        pe_2h = (m['m2h'] < 0) and (avg_neg_2h > 0) and (abs(m['m2h']) >= 1.8 * avg_neg_2h)
-        pe_fp = r['is_buy'] and (55.0 <= fp <= 85.0) and (fp > prev_fp)
-        pe_exh = (m['m1d'] >= -4.50)
-        pe_vol = (vol_r >= 1.35)
-        if pe_nifty_ok and pe_alpha and pe_2h and pe_fp and pe_exh and pe_vol:
-            score = abs(m['alpha']) + vol_r + (r['oos_wr'] / 50.0)
-            candidates.append((score, "PE", r, m, vol_r))
-
-        if fp > 90.0 and r.get('flip_candles', 999) <= 2:
-            reversals.append(f"{r['clean_name']} (Pressure: {fp:.0f}%, {r['flip_countdown_str']}, {r['flip_price_str']})")
-
-    if not candidates:
-        return {
-            'has_trade': False,
-            'conclusion': f"अभी कोई सटीक Option Buying सेटअप नहीं है — कोई ट्रेड न लें (Nifty 2h: {nifty_2h:+.2f}% | India VIX: {vix_val:.2f})",
-            'setup_row': None,
-            'reversals': reversals
-        }
-
-    candidates.sort(key=lambda x: x[0], reverse=True)
-    _, opt_side, best_r, best_m, best_vol = candidates[0]
-    ep = float(best_r['live_price'])
-    atm_strike, step = get_atm_strike(ep)
-    sl_pct = best_r['sl_pct']
-    tp_pct = best_r['target_pct']
-
-    if opt_side == "CE":
-        strike_pick = f"{atm_strike} CE (ATM) या {atm_strike + step} CE (1-Step OTM)"
-        spot_sl = ep * (1.0 - sl_pct / 100.0)
-        spot_tp = ep * (1.0 + tp_pct / 100.0)
-        dir_txt = "BUY CALL (CE — Short Covering)"
-    else:
-        strike_pick = f"{atm_strike} PE (ATM) या {atm_strike - step} PE (1-Step OTM)"
-        spot_sl = ep * (1.0 + sl_pct / 100.0)
-        spot_tp = ep * (1.0 - tp_pct / 100.0)
-        dir_txt = "BUY PUT (PE — Long Unwinding)"
-
-    setup_row = {
-        'स्टॉक': best_r['clean_name'],
-        'दिशा': dir_txt,
-        'सुझावित स्ट्राइक (मासिक एक्सपायरी)': strike_pick,
-        'स्पॉट एंट्री भाव': f"₹{ep:,.2f}",
-        'लॉट नियम': "केवल 1 लिक्विड लॉट (बिना एवरेजिंग)",
-        'स्पॉट Stop-Loss': f"₹{spot_sl:,.2f} ({sl_pct:.2f}% | या प्रीमियम में 12% SL)",
-        'स्पॉट Take Profit (1:2.5 RR)': f"₹{spot_tp:,.2f} (+{tp_pct:.2f}%)"
-    }
-    return {
-        'has_trade': True,
-        'conclusion': f"{best_r['clean_name']} [{opt_side}] सभी शर्तें पूरी कर रहा है (Vs Nifty Alpha: {best_m['alpha']:+.2f}%, 2h चाल: {best_m['m2h']:+.2f}%, Vol: {best_vol:.2f}x, Flip: {best_r['prev_flip_pressure_pct']}%→{best_r['flip_pressure_pct']}%)",
-        'setup_row': setup_row,
-        'reversals': reversals
-    }
-
-def analyze_nse_fno_blocks(block_len=50, future_len=12, sample_matches=15):
-    is_open, session_msg = get_nse_session_status()
-    all_tickers = NSE_FNO_STOCKS + BENCHMARK_TICKERS
-    raw = yf.download(tickers=all_tickers, period="60d", interval="15m", group_by='ticker', threads=True, progress=False, auto_adjust=True)
-    nifty_df = raw["^NSEI"].dropna() if "^NSEI" in raw.columns.get_level_values(0) else pd.DataFrame()
-    vix_df = raw["^INDIAVIX"].dropna() if "^INDIAVIX" in raw.columns.get_level_values(0) else pd.DataFrame()
-    nifty_1d, nifty_2h = 0.0, 0.0
-    if len(nifty_df) >= 26:
-        n_close = nifty_df['Close'].values
-        nifty_1d = ((n_close[-1] - n_close[-26]) / n_close[-26]) * 100.0
-        nifty_2h = ((n_close[-1] - n_close[-9]) / n_close[-9]) * 100.0
-    vix_val = float(vix_df['Close'].iloc[-1]) if not vix_df.empty else 14.0
-    results, rel_rows, rel_map = list(), list(), dict()
-    for ticker in NSE_FNO_STOCKS:
-        try:
-            if ticker not in raw.columns.get_level_values(0):
-                continue
-            df = raw[ticker].dropna(subset=['Open', 'High', 'Low', 'Close', 'Volume']).copy()
-            if len(df) < (block_len + future_len + 120):
-                continue
-            df.index = df.index.tz_localize('UTC').tz_convert('Asia/Kolkata') if df.index.tz is None else df.index.tz_convert('Asia/Kolkata')
-            ohlc, vol = df[['Open', 'High', 'Low', 'Close']].values, df['Volume'].values
-            c_ohlc, c_vol, c_df = ohlc[-(block_len+1):-1], vol[-(block_len+1):-1], df.iloc[-(block_len+1):-1]
-            c_vec = build_block_vectors(c_ohlc[np.newaxis, :, :], c_vol[np.newaxis, :])[0]
-            h_lim = len(ohlc) - (block_len + future_len + 2)
-            hist_vecs = build_block_vectors(
-                sliding_window_view(ohlc[:h_lim+block_len], (block_len, 4))[:, 0, :, :],
-                sliding_window_view(vol[:h_lim+block_len], block_len)
-            )
-            dists = np.linalg.norm(hist_vecs - c_vec, axis=1)
-            top_o, top_d = list(), list()
-            for s_i in np.argsort(dists):
-                if all(abs(int(s_i) - ch) >= 12 for ch in top_o):
-                    top_o.append(int(s_i))
-                    top_d.append(s_i)
-                if len(top_o) == sample_matches:
-                    break
-            if len(top_o) < sample_matches:
-                continue
-            ev = evaluate_stock_future(ohlc, df.index, top_o, block_len, future_len)
-            flip_info = compute_flip_radar(ohlc, hist_vecs, c_ohlc, c_vol, ev['is_buy'], ev['avg_up'], ev['avg_dn'], block_len, future_len, sample_matches)
-            prev_fp = compute_prev_pressure(ohlc, hist_vecs, ohlc[-(block_len+5):-5], vol[-(block_len+5):-5], ev['is_buy'], block_len, future_len, sample_matches)
-            live_p = float(ohlc[-1, 3])
-            p_1d = float(ohlc[-26, 3])
-            p_2h = float(ohlc[-9, 3])
-            m1d = ((live_p - p_1d) / p_1d) * 100.0
-            m2h = ((live_p - p_2h) / p_2h) * 100.0
-            alpha = m1d - nifty_1d
-            vol_r = float(np.mean(c_vol[-8:]) / max(np.mean(c_vol[:-8]), 1e-8))
-            clean_name = ticker.replace(".NS", "")
-            role = "Leader" if alpha > 0.75 else ("Lagging" if alpha < -0.75 else "In-Line")
-            rel_map[ticker] = {'m1d': m1d, 'm2h': m2h, 'alpha': alpha, 'role': role}
-            rel_rows.append({
-                'Stock': clean_name,
-                'Live Price (₹)': f"₹{live_p:,.2f}",
-                '1-Day Move (25c)': f"{m1d:+.2f}%",
-                'Last 2h Move (8c)': f"{m2h:+.2f}%",
-                'Vs Nifty (Alpha)': f"{alpha:+.2f}%",
-                'Volume Surge': f"{vol_r:.2f}x",
-                'Role': role
-            })
-            bo, bd = top_o[0], top_d[0]
-            results.append({
-                'ticker': ticker,
-                'clean_name': clean_name,
-                'live_price': live_p,
-                'vol_ratio': vol_r,
-                'similarity': max(0.0, (1.0 - (float(dists[bd])/14.0)) * 100.0),
-                'curr_start': c_df.index[0].strftime('%d %b %H:%M'),
-                'curr_end': c_df.index[-1].strftime('%d %b %H:%M'),
-                'hist_start': df.index[bo].strftime('%d %b %H:%M'),
-                'hist_end': df.index[bo+block_len-1].strftime('%d %b %H:%M'),
-                'curr_df': c_df,
-                'hist_df': df.iloc[bo:bo+block_len+future_len],
-                'prev_flip_pressure_pct': prev_fp,
-                **ev,
-                **flip_info
-            })
-        except Exception:
-            continue
-    chakravyuh = evaluate_nse_chakravyuh(results, rel_map, nifty_2h, vix_val)
-    meta = {
-        'is_open': is_open,
-        'session_msg': session_msg,
-        'nifty_1d': nifty_1d,
-        'nifty_2h': nifty_2h,
-        'vix': vix_val,
-        'chakravyuh': chakravyuh
-    }
-    return results, rel_rows, meta
