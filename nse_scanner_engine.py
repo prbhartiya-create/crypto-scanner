@@ -17,7 +17,6 @@ NSE_FNO_STOCKS = [
 
 BENCHMARK_TICKERS = ["^NSEI", "^INDIAVIX"]
 
-
 def get_nse_session_status():
     ist = pytz.timezone('Asia/Kolkata')
     now_ist = datetime.now(ist)
@@ -33,7 +32,6 @@ def get_nse_session_status():
         return False, "⚠️ इंट्राडे एग्ज़िट समय (3:15 PM के बाद) — कोई नई पोजीशन न बनाएं"
     return True, "✅ लाइव NSE ट्रेडिंग विंडो सक्रिय (9:45 AM – 3:15 PM IST)"
 
-
 def get_atm_strike(spot_price):
     if spot_price < 500:
         step = 5
@@ -47,7 +45,6 @@ def get_atm_strike(spot_price):
         step = 100
     return int(round(spot_price / step) * step), step
 
-
 def get_prev_day_close(df):
     dates = df.index.date
     last_date = dates[-1]
@@ -55,7 +52,6 @@ def get_prev_day_close(df):
     if np.any(prev_mask):
         return float(df['Close'].values[prev_mask][-1])
     return float(df['Close'].iloc[max(0, len(df) - 26)])
-
 
 def build_block_vectors(windows_ohlc, windows_vol):
     w_min = windows_ohlc.min(axis=(1, 2), keepdims=True)
@@ -69,7 +65,6 @@ def build_block_vectors(windows_ohlc, windows_vol):
     vwap_diff = (norm_ohlc[:, :, 3] - (np.cumsum(tp * rel_vol, axis=1) / cum_v)) * 1.2
     return np.hstack([norm_ohlc[:, :, 3], vol_adj_price, vwap_diff])
 
-
 def evaluate_stock_future(ohlc_values, df_index, top_orig_indices, block_len, future_len):
     chrono = sorted(top_orig_indices)
     train_idx, oos_set = chrono[:10], set(chrono[10:])
@@ -78,8 +73,8 @@ def evaluate_stock_future(ohlc_values, df_index, top_orig_indices, block_len, fu
     avg_up, avg_dn = float(np.mean(up_moves)), float(np.mean(dn_moves))
     is_buy = avg_up >= avg_dn
     adv_arr, fav_arr = (dn_moves, up_moves) if is_buy else (up_moves, dn_moves)
-    sl_pct = max(0.35, min(float(np.percentile(adv_arr, 75)) * 1.05, 1.20))
-    target_pct = max(sl_pct * 1.8, min(float(np.percentile(fav_arr, 45)), sl_pct * 2.5))
+    sl_pct = max(0.35, min(float(np.percentile(adv_arr, 75)) * 1.05, 1.15))
+    target_pct = max(sl_pct * 1.35, min(float(np.percentile(fav_arr, 40)), sl_pct * 1.85))
     total_wins, oos_wins, win_candles, matches_info = 0, 0, list(), list()
     for rank, o_idx in enumerate(top_orig_indices):
         ep = float(ohlc_values[o_idx + block_len - 1, 3])
@@ -197,7 +192,6 @@ def compute_flip_radar(ohlc, hist_vecs, c_ohlc, c_vol, current_is_buy, avg_up, a
         'flip_pressure_pct': pressure
     }
 
-
 def compute_prev_pressure(ohlc, hist_vecs, prev_ohlc, prev_vol, current_is_buy, block_len, future_len, sample_matches=15):
     p_vec = build_block_vectors(prev_ohlc[np.newaxis, :, :], prev_vol[np.newaxis, :])[0]
     p_dists = np.linalg.norm(hist_vecs - p_vec, axis=1)
@@ -232,29 +226,31 @@ def evaluate_nse_chakravyuh(results, rel_map, nifty_2h, vix_val, max_risk_inr=80
         fp = float(r['flip_pressure_pct'])
         prev_fp = float(r.get('prev_flip_pressure_pct', 0))
         vol_r = float(r.get('vol_ratio', 1.0))
+        high_oos = (r['oos_wr'] >= 60.0)
+        alpha_req = 0.50 if high_oos else 1.15
 
         ce_nifty_ok = (-0.35 <= nifty_2h <= 1.25)
-        ce_alpha = (m['alpha'] >= 1.15)
-        ce_2h = (m['m2h'] > 0) and (avg_pos_2h > 0) and (m['m2h'] >= 1.5 * avg_pos_2h)
+        ce_alpha = (m['alpha'] >= alpha_req)
+        ce_2h = (m['m2h'] > 0) and (avg_pos_2h > 0) and (m['m2h'] >= 1.4 * avg_pos_2h)
         ce_is_squeeze = (not r['is_buy']) and (55.0 <= fp <= 85.0) and (fp > prev_fp)
-        ce_is_breakout = r['is_buy'] and (r['oos_wr'] >= 20.0) and (fp <= 65.0)
+        ce_is_breakout = r['is_buy'] and (r['oos_wr'] >= 20.0) and (fp <= 70.0)
         ce_exh = (m['m1d'] <= 4.50)
-        ce_vol = (vol_r >= 1.30)
+        ce_vol = (vol_r >= 1.25)
         if ce_nifty_ok and ce_alpha and ce_2h and (ce_is_squeeze or ce_is_breakout) and ce_exh and ce_vol:
-            mode_tag = "BREAKOUT" if ce_is_breakout else "SHORT COVERING"
-            score = abs(m['alpha']) + vol_r + (r['oos_wr'] / 40.0)
+            mode_tag = "HIGH-OOS BREAKOUT" if (ce_is_breakout and high_oos) else ("BREAKOUT" if ce_is_breakout else "SHORT COVERING")
+            score = abs(m['alpha']) + vol_r + (r['oos_wr'] / 35.0)
             candidates.append((score, "CE", mode_tag, r, m, vol_r))
 
         pe_nifty_ok = (-1.25 <= nifty_2h <= 0.35)
-        pe_alpha = (m['alpha'] <= -1.15)
-        pe_2h = (m['m2h'] < 0) and (avg_neg_2h > 0) and (abs(m['m2h']) >= 1.5 * avg_neg_2h)
+        pe_alpha = (m['alpha'] <= -alpha_req)
+        pe_2h = (m['m2h'] < 0) and (avg_neg_2h > 0) and (abs(m['m2h']) >= 1.4 * avg_neg_2h)
         pe_is_squeeze = r['is_buy'] and (55.0 <= fp <= 85.0) and (fp > prev_fp)
-        pe_is_breakdown = (not r['is_buy']) and (r['oos_wr'] >= 20.0) and (fp <= 65.0)
+        pe_is_breakdown = (not r['is_buy']) and (r['oos_wr'] >= 20.0) and (fp <= 70.0)
         pe_exh = (m['m1d'] >= -4.50)
-        pe_vol = (vol_r >= 1.30)
+        pe_vol = (vol_r >= 1.25)
         if pe_nifty_ok and pe_alpha and pe_2h and (pe_is_squeeze or pe_is_breakdown) and pe_exh and pe_vol:
-            mode_tag = "BREAKDOWN" if pe_is_breakdown else "LONG UNWINDING"
-            score = abs(m['alpha']) + vol_r + (r['oos_wr'] / 40.0)
+            mode_tag = "HIGH-OOS BREAKDOWN" if (pe_is_breakdown and high_oos) else ("BREAKDOWN" if pe_is_breakdown else "LONG UNWINDING")
+            score = abs(m['alpha']) + vol_r + (r['oos_wr'] / 35.0)
             candidates.append((score, "PE", mode_tag, r, m, vol_r))
 
         if fp > 90.0 and r.get('flip_candles', 999) <= 2:
@@ -286,10 +282,12 @@ def evaluate_nse_chakravyuh(results, rel_map, nifty_2h, vix_val, max_risk_inr=80
         spot_tp = ep * (1.0 - tp_pct / 100.0)
         dir_txt = f"BUY PUT (PE — {mode_tag})"
 
+    # India VIX के अनुसार डायनेमिक प्रीमियम SL%
+    prem_sl_pct = 20.0 if vix_val >= 18.0 else (15.0 if vix_val >= 14.0 else 12.0)
     net_risk_budget = max_risk_inr - 100.0
-    max_buy_value = net_risk_budget / 0.15
+    max_buy_value = net_risk_budget / (prem_sl_pct / 100.0)
     sizing_txt = f"1 लिक्विड लॉट (कुल प्रीमियम खरीद ≤ ₹{max_buy_value:,.0f} रखें)"
-    sl_txt = f"₹{spot_sl:,.2f} ({sl_pct:.2f}% | या प्रीमियम में 15% SL = अधिकतम ₹{net_risk_budget:,.0f} लॉस + फीस ≤ ₹{max_risk_inr:,.0f})"
+    sl_txt = f"₹{spot_sl:,.2f} ({sl_pct:.2f}% | या प्रीमियम में {prem_sl_pct:.0f}% SL [VIX {vix_val:.1f}] = अधिकतम ₹{net_risk_budget:,.0f} लॉस + फीस ≤ ₹{max_risk_inr:,.0f})"
 
     setup_row = {
         'स्टॉक': best_r['clean_name'],
@@ -306,7 +304,6 @@ def evaluate_nse_chakravyuh(results, rel_map, nifty_2h, vix_val, max_risk_inr=80
         'setup_row': setup_row,
         'reversals': reversals
     }
-
 
 def analyze_nse_fno_blocks(block_len=50, future_len=12, sample_matches=15, max_risk_inr=800.0):
     is_open, session_msg = get_nse_session_status()
@@ -394,13 +391,3 @@ def analyze_nse_fno_blocks(block_len=50, future_len=12, sample_matches=15, max_r
             })
         except Exception:
             continue
-    chakravyuh = evaluate_nse_chakravyuh(results, rel_map, nifty_2h, vix_val, max_risk_inr=max_risk_inr)
-    meta = {
-        'is_open': is_open,
-        'session_msg': session_msg,
-        'nifty_1d': nifty_1d,
-        'nifty_2h': nifty_2h,
-        'vix': vix_val,
-        'chakravyuh': chakravyuh
-    }
-    return results, rel_rows, meta
