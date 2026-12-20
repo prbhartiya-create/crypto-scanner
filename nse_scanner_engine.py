@@ -391,3 +391,14 @@ def analyze_nse_fno_blocks(block_len=50, future_len=12, sample_matches=15, max_r
             })
         except Exception:
             continue
+    chakravyuh = evaluate_nse_chakravyuh(results, rel_map, nifty_2h, vix_val, max_risk_inr=max_risk_inr)
+    meta = {
+        'is_open': is_open,
+        'session_msg': session_msg,
+        'nifty_1d': nifty_1d,
+        'nifty_2h': nifty_2h,
+        'vix': vix_val,
+        'chakravyuh': chakravyuh
+    }
+    return results, rel_rows, meta
+
