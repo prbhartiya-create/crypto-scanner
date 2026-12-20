@@ -215,8 +215,6 @@ def compute_prev_pressure(ohlc, hist_vecs, prev_ohlc, prev_vol, current_is_buy, 
     tot = max(p_up + p_dn, 1e-8)
     minority = p_up if not current_is_buy else p_dn
     return min(99, max(5, int(round((minority / tot) * 180))))
-
-
 def evaluate_nse_chakravyuh(results, rel_map, nifty_2h, vix_val, max_risk_inr=800.0):
     if not results or not rel_map:
         return {'has_trade': False, 'conclusion': "अभी कोई Nifty/Stock Option ब्रेकआउट सेटअप नहीं है — कोई ट्रेड न लें", 'setup_row': None, 'reversals': list()}
@@ -315,3 +313,94 @@ def analyze_nse_fno_blocks(block_len=50, future_len=12, sample_matches=15, max_r
     all_tickers = NSE_FNO_STOCKS + BENCHMARK_TICKERS
     raw = yf.download(tickers=all_tickers, period="60d", interval="15m", group_by='ticker', threads=True, progress=False, auto_adjust=True)
     nifty_df = raw["^NSEI"].dropna(subset=['Close']) if "^NSEI" in raw.columns.get_level_values(0) else pd.DataFrame()
+    vix_df = raw["^INDIAVIX"].dropna(subset=['Close']) if "^INDIAVIX" in raw.columns.get_level_values(0) else pd.DataFrame()
+    nifty_1d, nifty_2h = 0.0, 0.0
+    if not nifty_df.empty:
+        nifty_df.index = nifty_df.index.tz_localize('UTC').tz_convert('Asia/Kolkata') if nifty_df.index.tz is None else nifty_df.index.tz_convert('Asia/Kolkata')
+        n_close = nifty_df['Close'].values
+        n_prev = get_prev_day_close(nifty_df)
+        nifty_1d = ((n_close[-1] - n_prev) / n_prev) * 100.0
+        if len(n_close) >= 9:
+            nifty_2h = ((n_close[-1] - n_close[-9]) / n_close[-9]) * 100.0
+    vix_val = float(vix_df['Close'].iloc[-1]) if not vix_df.empty else 14.0
+    results, rel_rows, rel_map = list(), list(), dict()
+    for ticker in NSE_FNO_STOCKS:
+        try:
+            if ticker not in raw.columns.get_level_values(0):
+                continue
+            df = raw[ticker][['Open', 'High', 'Low', 'Close', 'Volume']].copy()
+            df[['Open', 'High', 'Low', 'Close']] = df[['Open', 'High', 'Low', 'Close']].ffill()
+            df['Volume'] = df['Volume'].fillna(0)
+            df = df.dropna(subset=['Close'])
+            if len(df) < (block_len + future_len + 100):
+                continue
+            df.index = df.index.tz_localize('UTC').tz_convert('Asia/Kolkata') if df.index.tz is None else df.index.tz_convert('Asia/Kolkata')
+            ohlc, vol = df[['Open', 'High', 'Low', 'Close']].values, df['Volume'].values
+            c_ohlc, c_vol, c_df = ohlc[-(block_len+1):-1], vol[-(block_len+1):-1], df.iloc[-(block_len+1):-1]
+            c_vec = build_block_vectors(c_ohlc[np.newaxis, :, :], c_vol[np.newaxis, :])[0]
+            h_lim = len(ohlc) - (block_len + future_len + 2)
+            hist_vecs = build_block_vectors(
+                sliding_window_view(ohlc[:h_lim+block_len], (block_len, 4))[:, 0, :, :],
+                sliding_window_view(vol[:h_lim+block_len], block_len)
+            )
+            dists = np.linalg.norm(hist_vecs - c_vec, axis=1)
+            top_o, top_d = list(), list()
+            for s_i in np.argsort(dists):
+                if all(abs(int(s_i) - ch) >= 12 for ch in top_o):
+                    top_o.append(int(s_i))
+                    top_d.append(s_i)
+                if len(top_o) == sample_matches:
+                    break
+            if len(top_o) < sample_matches:
+                continue
+            ev = evaluate_stock_future(ohlc, df.index, top_o, block_len, future_len)
+            flip_info = compute_flip_radar(ohlc, hist_vecs, c_ohlc, c_vol, ev['is_buy'], ev['avg_up'], ev['avg_dn'], block_len, future_len, sample_matches)
+            prev_fp = compute_prev_pressure(ohlc, hist_vecs, ohlc[-(block_len+5):-5], vol[-(block_len+5):-5], ev['is_buy'], block_len, future_len, sample_matches)
+            live_p = float(ohlc[-1, 3])
+            p_1d = get_prev_day_close(df)
+            p_2h = float(ohlc[-9, 3])
+            m1d = ((live_p - p_1d) / p_1d) * 100.0
+            m2h = ((live_p - p_2h) / p_2h) * 100.0
+            alpha = m1d - nifty_1d
+            vol_r = float(np.mean(c_vol[-8:]) / max(np.mean(c_vol[:-8]), 1e-8))
+            clean_name = ticker.replace(".NS", "")
+            role = "Leader" if alpha > 0.75 else ("Lagging" if alpha < -0.75 else "In-Line")
+            rel_map[ticker] = {'m1d': m1d, 'm2h': m2h, 'alpha': alpha, 'role': role}
+            rel_rows.append({
+                'Stock': clean_name,
+                'Live Price (₹)': f"₹{live_p:,.2f}",
+                '1-Day Move': f"{m1d:+.2f}%",
+                'Last 2h Move (8c)': f"{m2h:+.2f}%",
+                'Vs Nifty (Alpha)': f"{alpha:+.2f}%",
+                'Volume Surge': f"{vol_r:.2f}x",
+                'Role': role
+            })
+            bo, bd = top_o[0], top_d[0]
+            results.append({
+                'ticker': ticker,
+                'clean_name': clean_name,
+                'live_price': live_p,
+                'vol_ratio': vol_r,
+                'similarity': max(0.0, (1.0 - (float(dists[bd])/14.0)) * 100.0),
+                'curr_start': c_df.index[0].strftime('%d %b %H:%M'),
+                'curr_end': c_df.index[-1].strftime('%d %b %H:%M'),
+                'hist_start': df.index[bo].strftime('%d %b %H:%M'),
+                'hist_end': df.index[bo+block_len-1].strftime('%d %b %H:%M'),
+                'curr_df': c_df,
+                'hist_df': df.iloc[bo:bo+block_len+future_len],
+                'prev_flip_pressure_pct': prev_fp,
+                **ev,
+                **flip_info
+            })
+        except Exception:
+            continue
+    chakravyuh = evaluate_nse_chakravyuh(results, rel_map, nifty_2h, vix_val, max_risk_inr=max_risk_inr)
+    meta = {
+        'is_open': is_open,
+        'session_msg': session_msg,
+        'nifty_1d': nifty_1d,
+        'nifty_2h': nifty_2h,
+        'vix': vix_val,
+        'chakravyuh': chakravyuh
+    }
+    return results, rel_rows, meta
